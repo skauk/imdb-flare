@@ -41,9 +41,7 @@ export default {
 			return new Response(buffer, { headers: HEADERS });
 		}
 
-		url.pathname = "/__scheduled";
-		url.searchParams.append("cron", "0 5 * * *");
-		return new Response(`To test the scheduled handler, ensure you have used the "--test-scheduled" then try running "curl ${url.href}".`);
+		return new Response(null, { status: 404 });
 	},
 
 	async scheduled(event, env, ctx) {
