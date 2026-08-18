@@ -11,14 +11,15 @@ import { syncRatings } from "./cron.js";
 import { renderBadge } from "./image.jsx";
 
 const TCONST_ROUTE_RE = /^\/(tt\d+)\.(png|json)$/;
-const CACHE_TTL_SECONDS = 3_600;
 const HEADERS = {
 	"content-type": "image/png",
-	"cache-control": "public, max-age=86400",
+	"cache-control": "public, max-age=10800",
 };
 
 export default {
 	async fetch(req, env, ctx) {
+		const cache = caches.default;
+		const cacheKey = new Request(req.url, req);
 		const url = new URL(req.url);
 		const match = url.pathname.match(TCONST_ROUTE_RE);
 		const [, tconst, ext] = match ?? [];
@@ -30,15 +31,16 @@ export default {
 		}
 
 		if (match) {
-			let buffer = await env.CACHE.get(tconst, "arrayBuffer");
+			let response = await cache.match(cacheKey);
 
-			if (!buffer) {
+			if (!response) {
 				const row = await getRating(env, tconst);
-				buffer = await renderBadge(row).arrayBuffer();
+				const buffer = await renderBadge(row).arrayBuffer();
+				response = new Response(buffer, { headers: HEADERS });
+				ctx.waitUntil(cache.put(cacheKey, response.clone()));
 			}
-			ctx.waitUntil(env.CACHE.put(tconst, buffer, { expirationTtl: CACHE_TTL_SECONDS }));
 
-			return new Response(buffer, { headers: HEADERS });
+			return response;
 		}
 
 		return new Response(null, { status: 404 });
