@@ -1,6 +1,15 @@
 import { ImageResponse } from "@cloudflare/pages-plugin-vercel-og/api";
 
 import imdbLogoSvg from "../assets/IMDb_PrimaryLogo_Black.svg";
+import interRegular from "@fontsource/inter/files/inter-latin-400-normal.woff";
+import interBold from "@fontsource/inter/files/inter-latin-700-normal.woff";
+
+// The plugin's built-in font is a single Noto Sans Regular file, so weights
+// are not real. Provide actual regular and bold faces.
+const FONTS = [
+	{ name: "Inter", data: interRegular, weight: 400, style: "normal" },
+	{ name: "Inter", data: interBold, weight: 700, style: "normal" },
+];
 
 const LOGO_D = imdbLogoSvg.match(/<path[^>]*\sd="([^"]+)"/)[1];
 const LOGO_VIEWBOX = imdbLogoSvg.match(/viewBox="([^"]+)"/)[1];
@@ -30,7 +39,7 @@ export function renderBadge(row) {
 				width: "100%",
 				height: "100%",
 				backgroundColor: "transparent",
-				fontFamily: "sans serif",
+				fontFamily: "Inter",
 			}}
 		>
 			<div
@@ -52,7 +61,7 @@ export function renderBadge(row) {
 				{votes && <span style={{ fontSize: 9, fontWeight: 400, color: "#4d4d4d" }}>({votes})</span>}
 			</div>
 		</div>
-	), { width, height });
+	), { width, height, fonts: FONTS });
 }
 
 function formatShort(n) {

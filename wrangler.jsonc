@@ -39,6 +39,11 @@
 			"type": "Text",
 			"globs": ["**/*.svg"],
 			"fallthrough": true
+		},
+		{
+			"type": "Data",
+			"globs": ["**/*.woff"],
+			"fallthrough": true
 		}
 	]
 	/**
