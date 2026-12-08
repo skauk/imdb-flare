@@ -1,90 +1,113 @@
 import { upsertRatings } from "./db.js";
 
-const SOURCE_URL = "https://datasets.imdbws.com/title.ratings.tsv.gz";
-const SNAPSHOT_KEY = "title.ratings.tsv.gz";
+const SOURCE_URL = "https://datasets.imdbws.com";
+const DATASET = "title.ratings.tsv.gz";
 const TCONST_RE = /^tt\d+$/;
 
+const FLUSH_SIZE = 1000;
+
 export async function syncRatings(env) {
-	const res = await fetch(SOURCE_URL);
+	const res = await fetch(`${SOURCE_URL}/${DATASET}`);
 	if (!res.ok) {
 		throw new Error(`download failed: ${res.status} ${res.statusText}`);
 	}
+	// Only the compressed bytes (~7 MB) are held in memory; both files are
+	// decompressed and parsed as streams.
 	const newGzBuffer = await res.arrayBuffer();
-	const newText = await gunzipToText(newGzBuffer);
+	const prevObject = await env.SNAPSHOTS.get(DATASET);
 
-	const prevObject = await env.SNAPSHOTS.get(SNAPSHOT_KEY);
-	const prevText = prevObject ? await gunzipToText(await prevObject.arrayBuffer()) : "";
+	const oldRows = prevObject ? readRows(prevObject.body) : emptyRows();
+	const newRows = readRows(new Response(newGzBuffer).body);
 
-	const changed = diffRatings(prevText, newText);
-	console.log(`imdb ratings sync: ${changed.length} changed rows`);
+	let pending = [];
+	let total = 0;
+	const emit = async (row) => {
+		pending.push(row);
+		total++;
+		if (pending.length >= FLUSH_SIZE) {
+			const batch = pending;
+			pending = [];
+			await upsertRatings(env, batch);
+		}
+	};
 
-	await upsertRatings(env, changed);
-	await env.SNAPSHOTS.put(SNAPSHOT_KEY, newGzBuffer);
+	try {
+		await diffRatings(oldRows, newRows, emit);
+		if (pending.length) await upsertRatings(env, pending);
+	} finally {
+		await Promise.allSettled([oldRows.return(), newRows.return()]);
+	}
+	console.log(`imdb ratings sync: ${total} changed rows`);
+
+	// Only after every upsert succeeded; a failure leaves the old snapshot so
+	// the next run re-diffs against it.
+	await env.SNAPSHOTS.put(DATASET, newGzBuffer);
 }
 
-async function gunzipToText(buffer) {
-	const stream = new Response(buffer).body.pipeThrough(new DecompressionStream("gzip"));
-	return new Response(stream).text();
+async function* emptyRows() {}
+
+// Yields parsed rows from a gzipped TSV byte stream; header and malformed
+// lines are dropped by parseRow.
+async function* readRows(gzStream) {
+	const reader = gzStream
+		.pipeThrough(new DecompressionStream("gzip"))
+		.pipeThrough(new TextDecoderStream())
+		.getReader();
+	let buf = "";
+	try {
+		while (true) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buf += value;
+			let start = 0;
+			let idx;
+			while ((idx = buf.indexOf("\n", start)) !== -1) {
+				const row = parseRow(buf.slice(start, idx));
+				if (row) yield row;
+				start = idx + 1;
+			}
+			buf = buf.slice(start);
+		}
+		const last = parseRow(buf);
+		if (last) yield last;
+	} finally {
+		await reader.cancel().catch(() => {});
+	}
 }
 
-// Both old and new TSVs are sorted by tconst, so a single sorted merge finds
-// every added/changed row in one pass without holding a hashmap of ~1.5M rows.
-function diffRatings(oldText, newText) {
-	const changed = [];
-	let oldLine = nextLine(oldText, skipHeader(oldText));
-	let newLine = nextLine(newText, skipHeader(newText));
+// Both files are sorted by tconst, so a single merge finds every added or
+// changed row without holding a map of ~1.5M rows.
+async function diffRatings(oldRows, newRows, emit) {
+	let o = await oldRows.next();
+	let n = await newRows.next();
 
-	while (oldLine.line !== null && newLine.line !== null) {
-		if (oldLine.line === newLine.line) {
-			oldLine = nextLine(oldText, oldLine.next);
-			newLine = nextLine(newText, newLine.next);
-			continue;
-		}
-
-		const oldRow = parseRow(oldLine.line);
-		const newRow = parseRow(newLine.line);
-		if (!oldRow) {
-			oldLine = nextLine(oldText, oldLine.next);
-			continue;
-		}
-		if (!newRow) {
-			newLine = nextLine(newText, newLine.next);
-			continue;
-		}
-
-		if (oldRow.tconst === newRow.tconst) {
-			changed.push(newRow); // same id, different rating/votes
-			oldLine = nextLine(oldText, oldLine.next);
-			newLine = nextLine(newText, newLine.next);
-		} else if (oldRow.tconst < newRow.tconst) {
-			oldLine = nextLine(oldText, oldLine.next); // row dropped from new file
+	while (!o.done && !n.done) {
+		const cmp = compareTconst(o.value.tconst, n.value.tconst);
+		if (cmp === 0) {
+			if (o.value.rating !== n.value.rating || o.value.votes !== n.value.votes) {
+				await emit(n.value);
+			}
+			o = await oldRows.next();
+			n = await newRows.next();
+		} else if (cmp < 0) {
+			o = await oldRows.next(); // row dropped from new file
 		} else {
-			changed.push(newRow); // row added in new file
-			newLine = nextLine(newText, newLine.next);
+			await emit(n.value); // row added in new file
+			n = await newRows.next();
 		}
 	}
 
-	while (newLine.line !== null) {
-		const row = parseRow(newLine.line);
-		if (row) changed.push(row);
-		newLine = nextLine(newText, newLine.next);
+	while (!n.done) {
+		await emit(n.value);
+		n = await newRows.next();
 	}
-
-	return changed;
 }
 
-function skipHeader(text) {
-	const idx = text.indexOf("\n");
-	return idx === -1 ? text.length : idx + 1;
-}
-
-function nextLine(text, pos) {
-	if (pos >= text.length) return { line: null, next: pos };
-	let end = text.indexOf("\n", pos);
-	if (end === -1) end = text.length;
-	let line = text.slice(pos, end);
-	if (line.endsWith("\r")) line = line.slice(0, -1);
-	return { line, next: end + 1 };
+// IDs are zero-padded to 7 digits and grow to 8+, so file order is by length
+// first, then lexicographic. Plain string comparison would misorder them.
+function compareTconst(a, b) {
+	if (a.length !== b.length) return a.length - b.length;
+	return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function parseRow(line) {
@@ -94,7 +117,7 @@ function parseRow(line) {
 
 	const tconst = line.slice(0, tab1);
 	const rating = Number(line.slice(tab1 + 1, tab2));
-	const votes = Number(line.slice(tab2 + 1));
+	const votes = Number(line.slice(tab2 + 1).trimEnd());
 
 	if (!TCONST_RE.test(tconst) || !Number.isFinite(rating) || !Number.isInteger(votes)) {
 		return null;
