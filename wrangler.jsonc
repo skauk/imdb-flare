@@ -34,12 +34,6 @@
 			"bucket_name": "imdb-ratings-snapshots"
 		}
 	],
-	"kv_namespaces": [
-		{
-			"binding": "CACHE",
-			"id": "c27f8177a3184c8798f9f48bd165ab56"
-		}
-	],
 	"rules": [
 		{
 			"type": "Text",
